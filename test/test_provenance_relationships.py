@@ -113,6 +113,21 @@ class ProvenanceTests(unittest.TestCase):
             ps = pd.read_csv(out / 'guide_targeting_summary.tsv.gz',sep='\t').set_index('protospacerID')
             edges = pd.read_csv(out / 'site_relationships.tsv.gz',sep='\t')
             self.assertEqual(len(sites), len(ref)+len(qry))
+            # Role and synteny are independent, including source sites that
+            # are unmatched or unresolved; boolean source flag is consistent.
+            def site(g, assembly, chrom=None):
+                x = sites[(sites.protospacerID == g) & (sites.assembly == assembly)]
+                if chrom is not None:
+                    x = x[x.ref_chr == chrom]
+                return x.iloc[0]
+            self.assertEqual(site('PAM_4', 'ISO1_release6').site_role, 'design_source')
+            self.assertEqual(site('PAM_4', 'ISO1_release6').synteny_status, 'unmatched')
+            self.assertEqual(site('PAM_6', 'ISO1_release6').synteny_status, 'unresolved')
+            self.assertTrue(bool(site('PAM_4', 'ISO1_release6').matches_design_source))
+            self.assertEqual(site('PAM_1', 'BL54591', '2L').site_role, 'other_target')
+            self.assertEqual(site('PAM_1', 'BL54591', '2L').synteny_status, 'unmatched')
+            self.assertEqual(site('PAM_1', 'BL54591', 'X').site_role, 'corresponding_source')
+
             self.assertEqual(len(edges), 13)  # 2x3 + 1x1 + 1x1 + 2x2 + 1x1
             self.assertEqual(ps.loc['PAM_1','n_qry_unmatched'],1)
             self.assertEqual(ps.loc['PAM_1','n_qry_matched'],2)

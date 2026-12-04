@@ -15,6 +15,9 @@ include: "rules/05_alignment/align.smk"
 include: "rules/06_cfd_scores/score.smk"
 include: "rules/07_summary/summary.smk"
 include: "rules/08_figures/figures.smk"
+include: "rules/09_gene_annotation/liftoff.smk"
+include: "rules/10_gene_proximity/nearest_genes.smk"
+include: "rules/11_candidate_audit/audit.smk"
 
 rule all:
     input:
@@ -22,5 +25,8 @@ rule all:
         rules.plot_synteny_diagnostics.output.plot,
         rules.summarize_cfd.output.report,
         rules.summarize_targeting_landscape.output.report,
-        rules.summarize_targeting_landscape.output.table
+        rules.summarize_targeting_landscape.output.table,
+        rules.liftoff_bl54591_annotation.output.gff3,
+        "results/10_gene_proximity/unmatched_nearest_genes.tsv",
+        "results/10_gene_proximity/unresolved_nearest_genes.tsv"
     default_target: True

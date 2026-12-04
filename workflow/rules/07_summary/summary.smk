@@ -95,3 +95,30 @@ rule summarize_targeting_landscape:
             --query-label {params.query_label:q} \
             > {log:q} 2>&1
         """
+
+
+# Reporting-only addition: process the already-computed site table one record
+# at a time. No rerun of the expensive map_pam_orthology rule is necessary.
+rule annotate_target_site_status:
+    input:
+        sites = rules.map_pam_orthology.output.target_sites
+    output:
+        sites = f"results/07_summary/{config['ref_name']}_{config['query_name']}/target_sites_annotated.tsv.gz"
+    params:
+        ref_name = config["ref_name"],
+        query_name = config["query_name"]
+    log:
+        f"logs/07_summary/annotate_target_site_status_{config['ref_name']}_{config['query_name']}.log"
+    threads: 1
+    resources:
+        mem_mb = 1024,
+        runtime = 60
+    shell:
+        """
+        python3 workflow/scripts/add_site_annotations.py \
+            --input {input.sites:q} \
+            --output {output.sites:q} \
+            --reference {params.ref_name:q} \
+            --query {params.query_name:q} \
+            2> {log:q}
+        """

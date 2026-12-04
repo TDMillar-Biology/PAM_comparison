@@ -30,6 +30,16 @@ main_chromosomes:
 repeat_lib: "data/repeat_libraries/LarracuenteLab.Repeat.library.specieslib_mod2_Mel_042623.fasta"
 euchromatin_bed: "config/euchromatin_boundaries.bed"
 
+# FlyBase r6.58 / FB2024_03 gene annotation from dlpd_rna.
+# Copy dmel-all-r6.58.gtf to this path (not a GFF3).
+reference_gtf: "data/annotations/dmel-all-r6.58.gtf"
+
+# Reuse the dlpd_rna Liftoff alignment threshold.
+liftoff_sequence_coverage: 0.95
+
+
+gene_proximity_max_distance: 5000
+
 # Alignment Parameters
 bowtie_mismatches: 3
 max_hits: 10

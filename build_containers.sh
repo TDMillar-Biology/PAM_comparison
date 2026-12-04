@@ -5,3 +5,5 @@ for def in workflow/containers/definitions/*.def; do
         "workflow/containers/images/${name}.sif" \
         "$def" || exit 1
 done
+
+

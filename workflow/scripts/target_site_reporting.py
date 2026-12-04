@@ -67,6 +67,21 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
     ref_df["has_syntenic_partner"] = ref_df["name"].isin(matched_ref)
     qry_df["has_syntenic_partner"] = qry_df["name"].isin(matched_qry)
     qry_df["matches_design_source"] = qry_df["name"].isin(source_qry)
+    # In reference rows, source identity and a query source counterpart are
+    # different questions. This shared flag means "is the source locus (or
+    # its qualified query counterpart)" for each respective assembly.
+    ref_df["matches_design_source"] = ref_df["is_design_source"]
+    ref_df["site_role"] = np.where(ref_df["is_design_source"],
+                                   "design_source", "alternative")
+    # Query sites without a source correspondence are not necessarily off-targets:
+    # the homologous source may simply be undetectable with our Bowtie settings.
+    qry_df["site_role"] = np.where(qry_df["matches_design_source"],
+                                   "corresponding_source", "other_target")
+    for df in (ref_df, qry_df):
+        df["synteny_status"] = np.select(
+            [df["has_syntenic_partner"], df["syntenic_block"].isna()],
+            ["matched", "unresolved"], default="unmatched"
+        )
 
     # Site classes are independent of the number of Cartesian relationships.
     # A 'query_unmatched' site may be in a changed block, far from a projection,
@@ -99,7 +114,8 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
     output_cols = ["protospacerID", "name", "assembly", "ref_chr", "ref_start",
                    "ref_end", "protospacer", "genome_target", "wt", "sg", "pam", "CFD",
                    "mismatches", "midpoint", "syntenic_block",
-                   "site_class", "has_syntenic_partner", "matches_design_source",
+                   "site_class", "site_role", "synteny_status",
+                   "has_syntenic_partner", "matches_design_source",
                    "design_source_CFD_ref", "corresponding_source_CFD_query"] + provenance_cols
     target_path = out_dir / "target_sites.tsv.gz"
     import gzip
@@ -109,8 +125,6 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
             for start in range(0, len(df), 200_000):
                 chunk = df.iloc[start:start + 200_000].copy()
                 chunk["assembly"] = label
-                if "matches_design_source" not in chunk:
-                    chunk["matches_design_source"] = False
                 chunk["design_source_CFD_ref"] = chunk["protospacerID"].map(design_ref_cfd)
                 chunk["corresponding_source_CFD_query"] = chunk["protospacerID"].map(design_qry_cfd)
                 for col in provenance_cols:
