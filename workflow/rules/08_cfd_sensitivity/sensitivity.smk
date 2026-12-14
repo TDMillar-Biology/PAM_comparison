@@ -5,6 +5,9 @@ rule cfd_threshold_sensitivity:
         sites = rules.map_pam_orthology.output.target_sites
     output:
         summary = f"results/08_cfd_sensitivity/{config['ref_name']}_{config['query_name']}/threshold_summary.tsv",
+        synteny_completeness = f"results/08_cfd_sensitivity/{config['ref_name']}_{config['query_name']}/synteny_completeness.tsv",
+        synteny_enrichment = f"results/08_cfd_sensitivity/{config['ref_name']}_{config['query_name']}/synteny_enrichment.tsv",
+        mismatch_table = f"results/08_cfd_sensitivity/{config['ref_name']}_{config['query_name']}/mismatch_table.tsv",
         guide_counts = f"results/08_cfd_sensitivity/{config['ref_name']}_{config['query_name']}/guide_counts.tsv.gz"
     params:
         ref = config['ref_name'],
@@ -27,6 +30,9 @@ rule cfd_threshold_sensitivity:
             --thresholds {params.thresholds} \
             --summary {output.summary:q} \
             --guide-counts {output.guide_counts:q} \
+            --synteny-completeness {output.synteny_completeness:q} \
+            --synteny-enrichment {output.synteny_enrichment:q} \
+            --mismatch-table {output.mismatch_table:q} \
             --sort-memory 256M \
             > {log:q} 2>&1
         """

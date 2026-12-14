@@ -14,18 +14,20 @@ include: "rules/04_synteny/synteny.smk"
 include: "rules/05_alignment/align.smk"
 include: "rules/06_cfd_scores/score.smk"
 include: "rules/07_summary/summary.smk"
-include: "rules/08_figures/figures.smk"
+include: "rules/08_cfd_sensitivity/sensitivity.smk"
 include: "rules/09_gene_annotation/liftoff.smk"
 include: "rules/10_gene_proximity/nearest_genes.smk"
 include: "rules/11_candidate_audit/audit.smk"
-include: "rules/08_cfd_sensitivity/sensitivity.smk"
 include: "rules/08_cfd_sensitivity/portability.smk"
 include: "rules/12_candidate_validation/candidate_genes.smk"
 include: "rules/13_query_unmatched/query_unmatched.smk"
 include: "rules/13_query_unmatched/validate_selected_genes.smk"
+include: "rules/14_figures/figures.smk"
 
 rule all:
     input:
+        rules.cfd_threshold_sensitivity.output.synteny_completeness,
+        rules.cfd_threshold_sensitivity.output.synteny_enrichment,
         rules.plot_tolerance_venns.output.sunburst_plot,
         rules.plot_synteny_diagnostics.output.plot,
         rules.summarize_cfd.output.report,
