@@ -5,7 +5,7 @@ import csv
 from pathlib import Path
 
 SIMPLE = ['chr', 'start', 'end', 'protospacer_id', 'gene', 'distance', 'strain']
-EXTENDED = SIMPLE + ['gene_id', 'alignment_name', 'CFD', 'site_role', 'synteny_status']
+EXTENDED = SIMPLE + ['gene_id', 'alignment_name', 'CFD', 'site_role', 'synteny_status', 'target_strand', 'gene_chr', 'gene_start', 'gene_end', 'gene_strand']
 
 def main(inputs, strains, status, max_distance, table, extended, counts_file):
     for file in (table, extended, counts_file):
@@ -22,9 +22,11 @@ def main(inputs, strains, status, max_distance, table, extended, counts_file):
             with open(path) as source:
                 for line_no, line in enumerate(source, 1):
                     fields = line.rstrip('\n').split('\t')
-                    if len(fields) != 15:  # site BED7 + gene BED7 + distance
-                        raise ValueError(f'Expected 15 fields in {path}:{line_no}; got {len(fields)}')
-                    chrom, start, end, guide, align_id, cfd, role, gene_chr, _, _, gene_id, score, strand, gene_name, d = fields
+                    if len(fields) != 16:  # target BED8 + gene BED7 + distance
+                        raise ValueError(f'Expected 16 fields in {path}:{line_no}; got {len(fields)}')
+                    (chrom, start, end, guide, align_id, cfd, role, target_strand,
+                     gene_chr, gene_start, gene_end, gene_id, score,
+                     gene_strand, gene_name, d) = fields
                     total += 1
                     distance = int(d)
                     if distance < 0 or gene_chr == '.' or gene_id == '.':
@@ -35,7 +37,7 @@ def main(inputs, strains, status, max_distance, table, extended, counts_file):
                         kept += 1
                         basic = [chrom, start, end, guide, f'{gene_name} ({gene_id})', distance, strain]
                         a.writerow(basic)
-                        b.writerow(basic + [gene_id, align_id, cfd, role, status])
+                        b.writerow(basic + [gene_id, align_id, cfd, role, status, target_strand, gene_chr, gene_start, gene_end, gene_strand])
             c.writerow([strain, status, total, kept, beyond, no_gene])
             print(strain, status, total, kept, beyond, no_gene, sep='\t')
 

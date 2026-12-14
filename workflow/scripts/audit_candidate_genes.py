@@ -57,25 +57,33 @@ def read_associations(path):
     data = {}
     with open_text(path) as fh:
         reader = csv.DictReader(fh, delimiter='\t')
-        require_columns(reader, ['chr', 'start', 'end', 'strain', 'distance', 'gene'], path)
+        require_columns(reader, ['chr', 'start', 'end', 'strain', 'distance', 'gene',
+                                 'alignment_name', 'gene_chr', 'gene_start', 'gene_end',
+                                 'gene_strand', 'target_strand', 'site_role', 'synteny_status'], path)
         if 'protospacer_id' not in reader.fieldnames and 'protospacerID' not in reader.fieldnames:
             raise ValueError(f'{path}: missing protospacer ID; apply the previous reporting patch')
         for row in reader:
+            if row['synteny_status'] != 'unmatched':
+                raise ValueError(f"Expected unmatched nearest-gene input; got {row['synteny_status']}")
             gene = get_gene(row)
             if gene is None:
                 continue
             guide = get_guide(row)
             if not guide:
                 raise ValueError('Blank guide ID in nearest-gene row')
-            key = (gene, guide, row['strain'], row['chr'], row['start'], row['end'])
+            key = (gene, guide, row['strain'], row['alignment_name'], row['chr'], row['start'], row['end'], row['target_strand'])
             # A site can have multiple nearest-gene associations; don't conflate them.
             data[key] = {
                 'gene': gene, 'gene_id': GENE_IDS[gene], 'protospacer_id': guide,
                 'strain': row['strain'], 'site_chr': row['chr'],
                 'site_start': row['start'], 'site_end': row['end'],
-                'distance': row['distance'],
+                'distance': row['distance'], 'alignment_name': row['alignment_name'],
+                'target_strand': row['target_strand'], 'gene_chr': row['gene_chr'],
+                'gene_start': row['gene_start'], 'gene_end': row['gene_end'],
+                'gene_strand': row['gene_strand'], 'site_role': row['site_role'],
+                'synteny_status': row['synteny_status'],
             }
-    return sorted(data.values(), key=lambda x: (x['gene'], x['protospacer_id'], x['strain'], x['site_chr'], int(x['site_start'])))
+    return sorted(data.values(), key=lambda x: (x['gene'], x['protospacer_id'], x['strain'], x['site_chr'], int(x['site_start']), x['alignment_name']))
 
 
 def site_strand(r):
@@ -124,8 +132,9 @@ def main(args):
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     assoc_columns = ['gene', 'gene_id', 'protospacer_id', 'strain', 'site_chr',
-                     'site_start', 'site_end', 'distance', 'alignment_found', 'alignment_name',
-                     'site_role', 'synteny_status', 'CFD', 'mismatches']
+                     'site_start', 'site_end', 'distance', 'alignment_name', 'target_strand',
+                     'gene_chr', 'gene_start', 'gene_end', 'gene_strand',
+                     'alignment_found', 'site_role', 'synteny_status', 'CFD', 'mismatches']
     site_columns = ['protospacer_id', 'genes_from_nearest_table', 'assembly', 'alignment_name',
                     'chr', 'start', 'end', 'strand', 'site_role', 'synteny_status',
                     'CFD', 'mismatches', 'protospacer', 'genome_target', 'pam',
@@ -170,11 +179,15 @@ def main(args):
     association_rows = []
     not_found = 0
     for a in associations:
-        # Do not require strand because the nearest table does not contain it.
+        # Join on the alignment identifier rather than reconstructing identity by coordinates.
         matches = [r for r in wanted.get(a['protospacer_id'], [])
-                   if r['assembly'] == a['strain'] and r['ref_chr'] == a['site_chr']
+                   if r['assembly'] == a['strain'] and r['name'] == a['alignment_name']
+                   and r['ref_chr'] == a['site_chr']
                    and r['ref_start'] == a['site_start'] and r['ref_end'] == a['site_end']
-                   and r['synteny_status'] == 'unmatched']
+                   and r['synteny_status'] == 'unmatched'
+                   and (a['target_strand'] == '.' or site_strand(r) == a['target_strand'])]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous alignment join for {a['protospacer_id']} / {a['alignment_name']}")
         if not matches:
             not_found += 1
             association_rows.append({**a, 'alignment_found': 'no', 'alignment_name': '',
@@ -199,6 +212,7 @@ def main(args):
             source_assoc = bool(source and any(
                 a['strain'] == args.reference and a['site_chr'] == source['ref_chr']
                 and a['site_start'] == source['ref_start'] and a['site_end'] == source['ref_end']
+                and a['alignment_name'] == source['name']
                 for a in associated))
             max_qry_cfd = max((score_number(r['CFD']) for r in corresponding), default=float('-inf'))
             src_cfd = score_number(source['CFD']) if source else float('-inf')

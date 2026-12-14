@@ -2,7 +2,7 @@
 # Run with --allowed-rules audit_candidate_gene_pams to isolate this stage.
 CANDIDATE_DIR = 'results/11_candidate_gene_audit'
 CANDIDATE_SITES = f"results/07_summary/{config['ref_name']}_{config['query_name']}/target_sites.tsv.gz"
-CANDIDATE_NEAREST = 'results/10_gene_proximity/unmatched_nearest_genes.tsv'
+CANDIDATE_NEAREST = 'results/10_gene_proximity/unmatched_nearest_genes_extended.tsv'
 
 rule audit_candidate_gene_pams:
     input:

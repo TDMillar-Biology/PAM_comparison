@@ -47,7 +47,7 @@ rule prepare_query_gene_bed:
         """
 
 
-# (2) Extract four BED7 files in ONE sequential pass through 25M records.
+# (2) Extract four BED8 files in ONE sequential pass through 25M records.
 rule extract_gene_proximity_sites:
     input:
         sites = rules.map_pam_orthology.output.target_sites

@@ -3,8 +3,8 @@
 
 rule map_pam_orthology:
     input:
-        ref_cfd = rules.compute_cfd_ref.output.cfd,
-        qry_cfd = rules.compute_cfd_qry.output.cfd,
+        ref_cfd = rules.filter_differential_suppression.output.ref,
+        qry_cfd = rules.filter_differential_suppression.output.qry,
         delta   = rules.nucmer_synteny.output.delta,
         # Each guide ID is tied to its original ISO1 locus and PAM here.
         source_manifest = rules.discover_pams.output.manifest

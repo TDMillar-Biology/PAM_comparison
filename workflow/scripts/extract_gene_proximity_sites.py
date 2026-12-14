@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream annotated sites to four BED7 files without materializing a DataFrame."""
+"""Stream annotated sites to four BED8 files without materializing a DataFrame."""
 import argparse
 import csv
 import gzip
@@ -27,8 +27,12 @@ def main(source, out_dir, reference, query):
             start, end = int(r['ref_start']), int(r['ref_end'])
             if start < 0 or end <= start:
                 raise ValueError(f'Invalid target site: {r}')
+            # source_strand is the ORIGINAL GUIDE strand; it is not necessarily
+            # the orientation of a secondary target alignment. Never substitute it.
+            target_strand = next((r[field] for field in ('target_strand', 'ref_strand', 'strand')
+                                  if r.get(field) in ('+', '-')), '.')
             values = [r['ref_chr'], str(start), str(end), r['protospacerID'],
-                      r['name'], r['CFD'], r['site_role']]
+                      r['name'], r['CFD'], r['site_role'], target_strand]
             if any('\t' in v or '\n' in v for v in values):
                 raise ValueError('Site field contains tab/newline')
             outputs[key].write('\t'.join(values) + '\n')

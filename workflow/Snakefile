@@ -18,6 +18,11 @@ include: "rules/08_figures/figures.smk"
 include: "rules/09_gene_annotation/liftoff.smk"
 include: "rules/10_gene_proximity/nearest_genes.smk"
 include: "rules/11_candidate_audit/audit.smk"
+include: "rules/08_cfd_sensitivity/sensitivity.smk"
+include: "rules/08_cfd_sensitivity/portability.smk"
+include: "rules/12_candidate_validation/candidate_genes.smk"
+include: "rules/13_query_unmatched/query_unmatched.smk"
+include: "rules/13_query_unmatched/validate_selected_genes.smk"
 
 rule all:
     input:
@@ -28,5 +33,6 @@ rule all:
         rules.summarize_targeting_landscape.output.table,
         rules.liftoff_bl54591_annotation.output.gff3,
         "results/10_gene_proximity/unmatched_nearest_genes.tsv",
-        "results/10_gene_proximity/unresolved_nearest_genes.tsv"
+        "results/10_gene_proximity/unresolved_nearest_genes.tsv",
+        "results/05_alignment/differentially_suppressed_pams.txt"
     default_target: True

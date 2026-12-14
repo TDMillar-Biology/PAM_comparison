@@ -1,0 +1,24 @@
+Bootstrap: docker
+From: condaforge/miniforge3:latest
+
+%labels
+    Author "CRISPR-CFD Pipeline"
+    Stage "12_candidate_validation"
+
+%post
+    set -e
+    conda create -y -n candidate_validation -c conda-forge -c bioconda \
+        --strict-channel-priority python=3.12 samtools minimap2 pysam
+    conda clean -a -y
+
+%environment
+    export PATH=/opt/conda/envs/candidate_validation/bin:$PATH
+    export CONDA_DEFAULT_ENV=candidate_validation
+
+%test
+    python3 -c 'import pysam; print("pysam", pysam.__version__)'
+    samtools --version | head -1
+    minimap2 --version
+
+%runscript
+    exec "$@"

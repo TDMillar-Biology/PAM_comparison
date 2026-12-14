@@ -53,3 +53,29 @@ rule compute_cfd_qry:
             --pam-scores {input.pam_scores} \
             --threads {threads} > {log} 2>&1
         """
+
+rule filter_differential_suppression:
+    input:
+        ref = rules.compute_cfd_ref.output.cfd,
+        qry = rules.compute_cfd_qry.output.cfd,
+        differential = rules.compare_suppressed_pams.output.diff
+    output:
+        ref = f"results/06_cfd_scores/{config['ref_name']}_filtered_cfd.csv",
+        qry = f"results/06_cfd_scores/{config['query_name']}_filtered_cfd.csv"
+    log:
+        "logs/06_cfd_scores/filter_differential_suppression.log"
+    container:
+        "workflow/containers/images/python_analysis.sif"
+    threads: 1
+    resources:
+        mem_mb = 2048
+    shell:
+        """
+        python3 workflow/scripts/filter_differential_suppression.py \
+            --ref {input.ref:q} \
+            --qry {input.qry:q} \
+            --differential {input.differential:q} \
+            --ref-out {output.ref:q} \
+            --qry-out {output.qry:q} \
+            > {log:q} 2>&1
+        """
