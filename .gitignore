@@ -2,6 +2,7 @@
 results/
 old_results_target_removal/
 data/
+hold/
 .snakemake/
 
 # Large archives
@@ -37,3 +38,5 @@ figures/dag.png
 # Operating system / editor files
 .DS_Store
 *~
+
+/hold/
