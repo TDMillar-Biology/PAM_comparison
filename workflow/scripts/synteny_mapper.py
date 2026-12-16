@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
-"""Map ISO1-derived CRISPR candidates and summarize conservation by tolerance.
+"""
+Characterize ISO1-derived guide targeting across two genome assemblies.
 
-Synteny projections and best alignment pairs are computed once here. Downstream
-figures must use conservation_by_tolerance.tsv rather than rematching targets.
+Assign syntenic blocks to genomic alignments, generate candidate
+reference-query alignment pairs by protospacerID, and classify
+relationships using chromosome, block and projection agreement.
 
-Definitions (count unique protospacerID, not Bowtie alignment rows):
-  shared:           detected in both raw CFD alignment tables
-  within_tolerance: shared with a selected projected match at distance <= tol
-  exceeds_tolerance: shared with a selected projected match at distance > tol
-  synteny_unresolved: shared, but no usable mapped reference/query pair
-  ref_only/qry_only: detected in only one raw CFD alignment table
+Report findings at three levels:
+    1. Individual guides
+    2. Individual genomic alignments
+    3. Candidate alignment pairs
 
-The original one-best-pair outputs below are kept for backward comparison.
-New reports retain all alignment-level target sites and all Cartesian pairs;
-only same-chromosome, same-block matches within tolerance are marked as
-qualifying correspondences. Block boundaries may create unresolved cases.
+Alignments without unique syntenic assignments are retained in
+alignment-level and guide-level reporting.
 """
 
 from svmu2.orchestration.parse import parse
@@ -23,11 +21,9 @@ import argparse
 from pathlib import Path
 import pandas as pd
 import numpy as np
-from target_site_reporting import mark_design_source, write_analysis_tables
+import gzip
 
-DEFAULT_TOLERANCES = (100, 300, 1000, 10000, 100000, 1000000)
 REQUIRED_CFD_COLUMNS = {"protospacerID", "ref_chr", "ref_start", "ref_end"}
-
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Synteny-guided PAM orthology and conservation statistics")
@@ -35,18 +31,14 @@ def parse_args():
     parser.add_argument("--query-cfd", required=True, type=Path)
     parser.add_argument("--delta", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--source-manifest", type=Path,
-                        help="PAM discovery TSV; enables alignment/site-level reporting")
+    parser.add_argument("--source-manifest", required=True, type=Path, help="PAM discovery TSV; enables alignment/site-level reporting")
     parser.add_argument("--ref-name", default="ISO1")
     parser.add_argument("--query-name", default="BL54591")
     parser.add_argument("--tol", type=int, default=1000,
-                        help="Primary distance threshold for conserved_pams.csv (bp)")
-    parser.add_argument("--tolerances", nargs="+", type=int, default=DEFAULT_TOLERANCES,
-                        help="Distance thresholds to include in conservation_by_tolerance.tsv (bp)")
+                        help="Maximum allowable positional deviation from the syntenic projection (bp)")
     args = parser.parse_args()
-    if args.tol < 0 or any(t < 0 for t in args.tolerances):
+    if args.tol < 0:
         parser.error("Distance tolerances must be non-negative")
-    args.tolerances = sorted(set(args.tolerances) | {args.tol})
     args.out_dir.mkdir(parents=True, exist_ok=True)
     return args
 
@@ -68,15 +60,17 @@ def assign_synteny(df, trees, mode="reference"):
     # Preserve the existing rule: only unambiguous single-interval assignments
     # are projected. We do not reject pairs solely for differing block IDs.
     df_out = df.copy()
-    block_ids, yhats = [], []
+    block_ids, yhats = [], [] # track block_ids and yhats by index
     for row in df.itertuples(index=False):
-        tree = trees.get(row.ref_chr)
+        tree = trees.get(row.ref_chr) # pull the relevant interval tree
         x = row.midpoint
-        if tree is None:
+
+        if tree is None: # fall back to None
             block_ids.append(None)
             if mode == "reference":
                 yhats.append(None)
             continue
+        
         hits = tree.at(x)
         if len(hits) == 1:
             hit_data = next(iter(hits)).data
@@ -88,16 +82,19 @@ def assign_synteny(df, trees, mode="reference"):
             block_ids.append(None)
             if mode == "reference":
                 yhats.append(None)
-    df_out["syntenic_block"] = block_ids
+
+    df_out["syntenic_block"] = block_ids # add block ids column
+
     if mode == "reference":
-        df_out["yhat"] = yhats
+        df_out["yhat"] = yhats # add yhats column
+
     return df_out
 
 
 def candidate_counts(ref_df: pd.DataFrame, qry_df: pd.DataFrame) -> dict:
     """Count unique candidate IDs before synteny filtering."""
-    ref_ids = pd.Index(ref_df["protospacerID"].unique())
-    qry_ids = pd.Index(qry_df["protospacerID"].unique())
+    ref_ids = pd.Index(ref_df["protospacerID"].unique()) # unique protospacer IDs from ref
+    qry_ids = pd.Index(qry_df["protospacerID"].unique()) # unique protospacer IDs from qry
     n_shared = len(ref_ids.intersection(qry_ids, sort=False))
     return {
         "ref_detected": len(ref_ids),
@@ -108,295 +105,403 @@ def candidate_counts(ref_df: pd.DataFrame, qry_df: pd.DataFrame) -> dict:
         "total_candidates": len(ref_ids) + len(qry_ids) - n_shared,
     }
 
+def write_paired_relationships(merged, out_dir):
+    """Write every candidate pair, including pairs that failed to match."""
+    edge_cols = [
+        "protospacerID",
+        "name_ref", "name_qry",
+        "ref_chr_ref", "ref_start_ref", "ref_end_ref",
+        "ref_chr_qry", "ref_start_qry", "ref_end_qry",
+        "syntenic_block_ref", "syntenic_block_qry",
+        "same_chr", "same_block",
+        "comparable_proj_dist",
+        "relationship",
+        "is_design_source_ref",
+        "CFD_ref", "CFD_qry", "delta_CFD",
+    ]
+    
+    with gzip.open(out_dir / "all_ref_qry_aln_pairs.tsv.gz", "wt", newline="") as fh:
+        first = True
+        for start in range(0, len(merged), 200_000):
+            # Avoid copying the complete 23M-row join a second time.
+            chunk = merged.iloc[start:start + 200_000][edge_cols].copy()
+            chunk.to_csv(fh, sep="\t", index=False, header=first, na_rep="NA")
+            first = False
 
-def summarize_tolerances(merged_best: pd.DataFrame, counts: dict, tolerances) -> pd.DataFrame:
-    """Exhaustive, mutually exclusive conservation counts for every tolerance."""
-    matched = len(merged_best)  # One row per protospacerID after best-pair selection.
-    if matched > counts["shared"]:
-        raise ValueError("More selected pairs than candidate IDs detected in both tables")
-    unresolved = counts["shared"] - matched
-    distances = merged_best["proj_dist"].to_numpy(dtype=float)
-    if not np.isfinite(distances).all():
-        raise ValueError("Selected orthology pairs have nonfinite projection distances")
+def write_all_alns(ref_df, qry_df, source, design_ref_cfd, design_qry_cfd,
+                       out_dir, ref_name, qry_name):
+    """Write one row per alignment, including unresolved sites."""
+    provenance_cols = ["source_chr", "source_start", "source_end", "source_strand", "source_pam"]
+    output_cols = ["protospacerID", "name", "assembly", "ref_chr", "ref_start",
+                   "ref_end", "protospacer", "genome_target", "wt", "sg", "pam", "CFD",
+                   "mismatches", "midpoint", "syntenic_block",
+                   "site_class", "site_role", "synteny_status",
+                   "has_syntenic_partner", "matches_design_source",
+                   "design_source_CFD_ref", "corresponding_source_CFD_query"] + provenance_cols
+    target_path = out_dir / "all_alignments_with_provenance.tsv.gz"
+    with gzip.open(target_path, "wt", newline="") as fh:
+        first = True
+        for label, df in ((ref_name, ref_df), (qry_name, qry_df)):
+            for start in range(0, len(df), 200_000):
+                chunk = df.iloc[start:start + 200_000].copy()
+                chunk["assembly"] = label
+                chunk["design_source_CFD_ref"] = chunk["protospacerID"].map(design_ref_cfd)
+                chunk["corresponding_source_CFD_query"] = chunk["protospacerID"].map(design_qry_cfd)
+                for col in provenance_cols:
+                    chunk[col] = chunk["protospacerID"].map(source[col])
+                # Source and target PAMs are distinct; 'pam' is the dinucleotide
+                # fetched from the *aligned genome* and used in CFD scoring.
+                chunk.reindex(columns=output_cols).to_csv(
+                    fh, sep="\t", index=False, header=first, na_rep="NA"
+                )
+                first = False
 
-    ref_blocks = merged_best["syntenic_block_ref"].to_numpy()
-    qry_blocks = merged_best["syntenic_block_qry"].to_numpy()
-    same_block = ref_blocks == qry_blocks
-    # Cross-chromosome matches are diagnostic; a block-ID match alone is not proof of orthology.
-    ref_chrom = merged_best["ref_chr_ref"].to_numpy()
-    qry_chrom = merged_best["ref_chr_qry"].to_numpy()
-    different_chrom = ref_chrom != qry_chrom
-    rows = []
-    for tol in tolerances:
-        within = distances <= tol
-        n_within = int(within.sum())
-        n_exceeds = matched - n_within
-        row = {
-            "tolerance_bp": int(tol),
-            "ref_detected": counts["ref_detected"],
-            "qry_detected": counts["qry_detected"],
-            "total_candidates": counts["total_candidates"],
-            "shared": counts["shared"],
-            "ref_only": counts["ref_only"],
-            "qry_only": counts["qry_only"],
-            "within_tolerance": n_within,
-            "exceeds_tolerance": n_exceeds,
-            "synteny_unresolved": unresolved,
-            "same_block_within": int((same_block & within).sum()),
-            "different_block_within": int((~same_block & within).sum()),
-            "same_block_exceeds": int((same_block & ~within).sum()),
-            "different_block_exceeds": int((~same_block & ~within).sum()),
-            "different_chromosome_within": int((different_chrom & within).sum()),
-            "different_chromosome_exceeds": int((different_chrom & ~within).sum()),
-        }
-        if n_within + n_exceeds + unresolved != counts["shared"]:
-            raise AssertionError("Shared-candidate accounting failed")
-        if (row["ref_only"] + row["qry_only"] + n_within + n_exceeds + unresolved
-                != counts["total_candidates"]):
-            raise AssertionError("Mutually exclusive category accounting failed")
-        rows.append(row)
-    return pd.DataFrame(rows)
+def pair_alignments(ref_df, qry_df, tol):
+    """Generate and classify all eligible reference-query alignment pairs."""
 
-
-def merge_and_filter(ref_df, qry_df, out_dir, tol, tolerances, counts,
-                     source=None, ref_name="ISO1", query_name="BL54591"):
-    print("[INFO] Selecting nearest projected reference/query alignment per candidate")
+    # Exclude alignments with zero or multiple syntenic block assignments.
     ref_mapped = ref_df.dropna(subset=["syntenic_block", "yhat"])
     qry_mapped = qry_df.dropna(subset=["syntenic_block"])
 
-    # Preserve the original candidate-ID join and minimum-distance selection.
-    # Different block IDs are allowed (and counted), because neighboring blocks
-    # may differ at genuine syntenic boundaries.
-
-
-    # Distribution of Cartesian relationships per protospacer
-    ref_counts = ref_mapped.groupby("protospacerID").size().rename("n_ref")
-    qry_counts = qry_mapped.groupby("protospacerID").size().rename("n_qry")
-
-    pair_counts = pd.concat([ref_counts, qry_counts], axis=1, join="inner")
-    pair_counts["n_pairs"] = pair_counts["n_ref"] * pair_counts["n_qry"]
-
-    distribution = (
-        pair_counts["n_pairs"]
-        .value_counts()
-        .sort_index()
-        .rename_axis("relationships")
-        .reset_index(name="protospacers")
-    )
-
-    distribution["percent"] = (
-        100 * distribution["protospacers"] / len(pair_counts)
-    )
-
-    print("\nCartesian relationship distribution:")
-    print(distribution.to_string(index=False))
-    print(f"\nMaximum relationships per protospacer: {pair_counts['n_pairs'].max()}")
-    print(f"Total candidate relationships: {pair_counts['n_pairs'].sum():,}")
-    print("\nReference × query alignment multiplicity:")
-    print(pd.crosstab(pair_counts["n_ref"], pair_counts["n_qry"]))
-
-    # Optional: retain the distribution as a TSV
-    distribution.to_csv(
-        out_dir / "cartesian_relationship_distribution.tsv",
-        sep="\t",
-        index=False
-    )
-
-
-    # Generate candidate relationships once (one-to-many mappings form a Cartesian product).
+    # Generate the Cartesian product of alignments per guide.
     merged = ref_mapped.merge(
         qry_mapped,
         on="protospacerID",
+        how="inner",
         suffixes=("_ref", "_qry"),
     )
 
-    # Chromosome and syntenic-block agreement
-    merged["same_chr"] = (
-        merged["ref_chr_ref"] == merged["ref_chr_qry"]
-    )
-
-    blocks_known = (
-        merged["syntenic_block_ref"].notna()
-        & merged["syntenic_block_qry"].notna()
-    )
+    # Determine chromosome and syntenic block agreement.
+    merged["same_chr"] = merged["ref_chr_ref"] == merged["ref_chr_qry"]
 
     merged["same_block"] = (
         merged["same_chr"]
-        & blocks_known
-        & (
-            merged["syntenic_block_ref"]
-            == merged["syntenic_block_qry"]
-        )
+        & (merged["syntenic_block_ref"] == merged["syntenic_block_qry"])
     )
 
-    # Preserve the original projected distance for the *legacy guide-level*
-    # outputs below.  Compute a separate chromosome-aware value for the new
-    # relationship-level diagnostic; distances between chromosomes are undefined.
-    merged["proj_dist"] = (merged["midpoint_qry"] - merged["yhat"]).abs()
-    merged["comparable_proj_dist"] = merged["proj_dist"].where(merged["same_chr"])
+    # Projected distances are undefined between chromosomes.
+    merged["comparable_proj_dist"] = (
+        (merged["midpoint_qry"] - merged["yhat"])
+        .abs()
+        .where(merged["same_chr"])
+    )
 
-    # Distinct category labels preserve chromosome/block differences. Only
-    # the first category qualifies as a corresponding genomic target site.
-    # Unassigned alignment rows are NOT in this merge (see unmapped_*.csv).
+    # Classify each candidate relationship.
     merged["relationship"] = np.select(
-        [merged["same_block"] & (merged["comparable_proj_dist"] <= tol),
-         merged["same_block"] & (merged["comparable_proj_dist"] > tol),
-         merged["same_chr"] & ~merged["same_block"],
-         ~merged["same_chr"]],
-        ["syntenic_within_tolerance", "same_block_outside_tolerance",
-         "same_chr_different_block", "different_chr"],
+        [
+            merged["same_block"] & (merged["comparable_proj_dist"] <= tol),
+            merged["same_block"] & (merged["comparable_proj_dist"] > tol),
+            merged["same_chr"] & ~merged["same_block"],
+            ~merged["same_chr"],
+        ],
+        [
+            "syntenic_within_tolerance",
+            "same_block_outside_tolerance",
+            "same_chr_different_block",
+            "different_chr",
+        ],
         default="unresolved",
     )
 
-    if source is not None:
-        # Classify every original reference and query alignment, including
-        # rows excluded from the Cartesian merge for ambiguous synteny.
-        write_analysis_tables(ref_df, qry_df, merged, source, out_dir,
-                              ref_name, query_name)
+    if merged["relationship"].eq("unresolved").any():
+        raise ValueError("Eligible alignment pairs contain unresolved relationships")
 
+    # Negative values indicate reduced predicted cutting activity in the query.
+    merged["delta_CFD"] = merged["CFD_qry"] - merged["CFD_ref"]
 
-    audit_ids = [
-        "PAM_1",
-        "PAM_1004379",
-        "PAM_1426868",
-        "PAM_1949538",
-        "PAM_220024",
-        "PAM_7654257",
-        "PAM_4922878",
+    return merged
+
+def mark_design_source(ref_df, manifest):
+    """
+    Identify the original discovery locus for each reference guide.
+    Validate manifest consistency and source-assignment cardinality.
+    """
+    source = manifest.set_index("protospacerID", verify_integrity=True)
+    ids = ref_df["protospacerID"]
+
+    # Verify that every observed reference guide exists in the manifest.
+    missing = ~ids.isin(source.index)
+    if missing.any():
+        raise ValueError(
+            f"{ids[missing].nunique():,} reference guide IDs missing from manifest"
+        )
+
+    # Verify that guide sequences agree with the discovery manifest.
+    expected_seq = ids.map(source["guide_23mer"])
+    mismatch = ~ref_df["protospacer"].eq(expected_seq).fillna(False)
+
+    if mismatch.any():
+        raise ValueError(
+            f"{ids[mismatch].nunique():,} guides disagree with manifest sequences"
+        )
+
+    # Identify the original discovery locus.
+    ref_df["is_design_source"] = (
+        ref_df["ref_chr"].eq(ids.map(source["source_chr"]))
+        & ref_df["ref_start"].eq(ids.map(source["source_start"]))
+        & ref_df["ref_end"].eq(ids.map(source["source_end"]))
+        & ref_df["genome_target"].eq(ref_df["protospacer"])
+    ).fillna(False)
+
+    # Count design-source assignments per observed reference guide.
+    source_counts = ref_df.groupby(
+        "protospacerID", sort=False
+    )["is_design_source"].sum()
+
+    n_missing = (source_counts == 0).sum()
+    n_unique = (source_counts == 1).sum()
+    n_multiple = (source_counts > 1).sum()
+
+    print("[INFO] Design-source cardinality (from mark_design_source):")
+    print(f"    Reference guides:    {len(source_counts):,}")
+    print(f"    No source:           {n_missing:,}")
+    print(f"    Unique source:       {n_unique:,}")
+    print(f"    Multiple sources:    {n_multiple:,}")
+
+    if n_multiple:
+        raise ValueError(
+            f"{n_multiple:,} guides have multiple design-source assignments"
+        )
+
+    return source
+
+def classify_sites(ref_df, qry_df, merged):
+    """Annotate both alignment tables in place and return per-guide source CFD maxima."""
+    required = {"protospacerID", "name", "ref_chr", "ref_start", "ref_end",
+                "CFD", "pam", "genome_target", "syntenic_block"}
+    for side, df in (("reference", ref_df), ("query", qry_df)):
+        missing = required - set(df.columns)
+        if missing:
+            raise ValueError(f"{side} CFD table missing {sorted(missing)}")
+        if not df["name"].is_unique:
+            raise ValueError(f"{side} alignment names are not unique")
+
+    qualifying = merged["relationship"].eq("syntenic_within_tolerance")
+    matching = merged.loc[qualifying, ["name_ref", "name_qry", "is_design_source_ref"]]
+    # Names are unique ONLY within their assembly, so never join ref and query
+    # by the '_1', '_2', ... suffix. These are independent identifier spaces.
+    matched_ref = matching["name_ref"].unique()
+    matched_qry = matching["name_qry"].unique()
+    source_qry = matching.loc[matching["is_design_source_ref"], "name_qry"].unique()
+
+    ref_df["has_syntenic_partner"] = ref_df["name"].isin(matched_ref)
+    qry_df["has_syntenic_partner"] = qry_df["name"].isin(matched_qry)
+    qry_df["matches_design_source"] = qry_df["name"].isin(source_qry)
+    # In reference rows, source identity and a query source counterpart are
+    # different questions. This shared flag means "is the source locus (or
+    # its qualified query counterpart)" for each respective assembly.
+    ref_df["matches_design_source"] = ref_df["is_design_source"]
+    ref_df["site_role"] = np.where(ref_df["is_design_source"],
+                                   "design_source", "alternative")
+    # Query sites without a source correspondence are not necessarily off-targets:
+    # the homologous source may simply be undetectable with our Bowtie settings.
+    qry_df["site_role"] = np.where(qry_df["matches_design_source"],
+                                   "corresponding_source", "other_target")
+    for df in (ref_df, qry_df):
+        df["synteny_status"] = np.select(
+            [df["has_syntenic_partner"], df["syntenic_block"].isna()],
+            ["matched", "unresolved"], default="unmatched"
+        )
+
+    # Site classes are independent of the number of Cartesian relationships.
+    # A 'query_unmatched' site may be in a changed block, far from a projection,
+    # or simply absent from the eligible pair table; it is NOT proof of an
+    # evolutionary insertion or proof of no sequence anywhere in ISO1.
+    ref_df["site_class"] = np.select(
+        [ref_df["is_design_source"], ref_df["syntenic_block"].isna(),
+         ref_df["has_syntenic_partner"]],
+        ["design_source", "unresolved", "conserved_alternative"],
+        default="reference_unmatched",
+    )
+    qry_df["site_class"] = np.select(
+        [qry_df["syntenic_block"].isna(), qry_df["matches_design_source"],
+         qry_df["has_syntenic_partner"]],
+        ["unresolved", "corresponding_source", "conserved_alternative"],
+        default="query_unmatched",
+    )
+
+    # Independent per-alignment CFD values (rather than CFD of each pair).
+    # The source-site reference score is normally 1.0, but derive it from data.
+    design_ref_cfd = (ref_df.loc[ref_df["is_design_source"]]
+                      .groupby("protospacerID")["CFD"].max())
+    design_qry_cfd = (qry_df.loc[qry_df["matches_design_source"]]
+                      .groupby("protospacerID")["CFD"].max())
+    return design_ref_cfd, design_qry_cfd
+
+def write_all_guides(ref_df, qry_df, design_ref_cfd, design_qry_cfd, out_dir):
+    """Count each alignment once per guide, regardless of its number of partners."""
+    tables = []
+    for label, df in (("ref", ref_df), ("qry", qry_df)):
+        grouped = df.groupby("protospacerID", sort=False)
+        table = grouped.size().to_frame(f"n_{label}")
+        table[f"n_{label}_matched"] = grouped["has_syntenic_partner"].sum()
+        for status in ("unresolved", "unmatched"):
+            ids = df.loc[df["synteny_status"].eq(status), "protospacerID"]
+            table[f"n_{label}_{status}"] = ids.value_counts(sort=False).reindex(table.index, fill_value=0)
+        tables.append(table)
+
+    per_guide = tables[0].join(tables[1], how="outer").fillna(0).astype("int32")
+    per_guide["delta_hits"] = per_guide["n_qry"] - per_guide["n_ref"]
+    per_guide["design_source_CFD_ref"] = design_ref_cfd
+    per_guide["corresponding_source_CFD_query"] = design_qry_cfd
+    query_unmatched = qry_df["synteny_status"].eq("unmatched")
+    per_guide["max_unmatched_qry_CFD"] = (
+        qry_df.loc[query_unmatched].groupby("protospacerID")["CFD"].max()
+    )
+    per_guide.index.name = "protospacerID"
+
+    for label in ("ref", "qry"):
+        cols = [f"n_{label}_{status}" for status in ("matched", "unmatched", "unresolved")]
+        if not per_guide[cols].sum(axis=1).eq(per_guide[f"n_{label}"]).all():
+            raise AssertionError(f"{label} alignment counts do not reconcile")
+
+    per_guide.to_csv(out_dir / "all_guides.tsv.gz", sep="\t",
+                     compression="gzip", na_rep="NA")
+
+def summarize_pairing(ref_df, qry_df, merged, tol):
+    """Report alignment assignment and candidate relationship statistics."""
+
+    print("\n[INFO] Syntenic block assignment")
+
+    for label, df in (("Reference", ref_df), ("Query", qry_df)):
+        total = len(df)
+        assigned = df["syntenic_block"].notna().sum()
+        unassigned = total - assigned
+
+        print(f"\n{label} alignments:")
+        print(f"    Total:       {total:,}")
+        print(f"    Assigned:    {assigned:,} ({100 * assigned / total:.4f}%)")
+        print(f"    Unassigned:  {unassigned:,} ({100 * unassigned / total:.4f}%)")
+
+    # Cartesian relationship counts.
+    total_pairs = len(merged)
+    paired_guides = merged["protospacerID"].nunique()
+
+    print("\n[INFO] Candidate alignment relationships")
+    print(f"    Total candidate pairs: {total_pairs:,}")
+    print(f"    Unique paired guides:  {paired_guides:,}")
+
+    if not total_pairs:
+        return
+
+    # Distribution of relationship classifications.
+    relationships = merged["relationship"].value_counts()
+
+    print("\n[INFO] Relationship distribution")
+
+    for relationship, count in relationships.items():
+        percent = 100 * count / total_pairs
+        print(f"    {relationship}: {count:,} ({percent:.4f}%)")
+
+    # Distribution of projection distances.
+    print("\n[INFO] Projected distance distribution (bp)")
+
+    distances = (
+        merged.groupby("relationship")["comparable_proj_dist"]
+        .describe(percentiles=[0.25, 0.50, 0.75, 0.95, 0.99])
+    )
+
+    print(distances.to_string(float_format=lambda x: f"{x:,.3f}"))
+
+    # Sensitivity to the shared-block requirement.
+    boundary = (
+        merged["relationship"].eq("same_chr_different_block")
+        & merged["comparable_proj_dist"].le(tol)
+    )
+
+    boundary_pairs = boundary.sum()
+    boundary_guides = merged.loc[boundary, "protospacerID"].nunique()
+
+    print(f"\n[INFO] Different-block pairs within {tol:,} bp")
+    print(f"    Pairs:  {boundary_pairs:,}")
+    print(f"    Guides: {boundary_guides:,}")
+
+def summarize_correspondence(ref_df, merged):
+    """Report correspondence multiplicity among qualifying relationships."""
+
+    qualifying = merged.loc[
+        merged["relationship"].eq("syntenic_within_tolerance"),
+        [
+            "protospacerID", "name_ref", "name_qry",
+            "is_design_source_ref", "CFD_qry",
+        ],
     ]
 
-    merged.loc[
-        merged["protospacerID"].isin(audit_ids)
-    ].to_csv(
-        out_dir / "relationship_examples.csv",
-        index=False
-    )
+    # Number of qualifying partners per alignment.
+    ref_degree = qualifying.groupby("name_ref", sort=False).size()
+    qry_degree = qualifying.groupby("name_qry", sort=False).size()
 
+    print("\n[INFO] Reference alignment partner multiplicity")
+    print(ref_degree.value_counts().sort_index().to_string())
 
-    # Number of alignments in each assembly
-    ref_counts = ref_mapped.groupby("protospacerID").size().rename("n_ref")
-    qry_counts = qry_mapped.groupby("protospacerID").size().rename("n_qry")
+    print("\n[INFO] Query alignment partner multiplicity")
+    print(qry_degree.value_counts().sort_index().to_string())
 
-    # Number of relationships of each type per protospacer
-    relationship_counts = (
-        merged.groupby(["protospacerID", "relationship"])
-        .size()
-        .unstack(fill_value=0)
-        .reindex(
-            columns=["syntenic_within_tolerance", "same_block_outside_tolerance",
-                     "same_chr_different_block", "different_chr", "unresolved"],
-            fill_value=0,
-        )
-    )
+    # Reciprocal one-to-one relationships.
+    unique_ref = qualifying["name_ref"].map(ref_degree).eq(1)
+    unique_qry = qualifying["name_qry"].map(qry_degree).eq(1)
 
-    pair_summary = pd.concat(
-        [ref_counts, qry_counts, relationship_counts],
-        axis=1,
-        join="inner"
-    ).fillna(0)
+    print("\n[INFO] Qualifying relationship multiplicity")
+    print(f"    Total:        {len(qualifying):,}")
+    print(f"    One-to-one:   {(unique_ref & unique_qry).sum():,}")
+    print(f"    One-to-many:  {(~unique_ref & unique_qry).sum():,}")
+    print(f"    Many-to-one:  {(unique_ref & ~unique_qry).sum():,}")
+    print(f"    Many-to-many: {(~unique_ref & ~unique_qry).sum():,}")
 
-
-
-    pair_summary["n_pairs"] = (
-        pair_summary["n_ref"] * pair_summary["n_qry"]
-    )
-
-
-    pair_summary["max_one_to_one"] = pair_summary[
-        ["n_ref", "n_qry"]
-    ].min(axis=1)
-
-    pair_summary["excess_syntenic"] = (
-        pair_summary["syntenic_within_tolerance"]
-        - pair_summary["max_one_to_one"]
-    ).clip(lower=0)
-
-    ambiguous = pair_summary[
-        pair_summary["excess_syntenic"] > 0
+    # Corresponding query alignments per reference design source.
+    sources = ref_df.loc[
+        ref_df["is_design_source"], "protospacerID"
     ]
 
-    print(
-        "\nProtospacers with more syntenic pairings "
-        "than possible one-to-one matches:",
-        len(ambiguous)
+    source_pairs = qualifying.loc[
+        qualifying["is_design_source_ref"]
+    ]
+
+    source_counts = (
+        source_pairs.groupby("protospacerID", sort=False)["name_qry"]
+        .nunique()
+        .reindex(sources, fill_value=0)
     )
 
-    print(
-        ambiguous[
-            ["n_ref", "n_qry", "syntenic_within_tolerance",
-            "max_one_to_one", "excess_syntenic"]
-        ].head(20).to_string()
+    print("n[INFO] Design-source correspondence")
+    print(f"    Total sources:          {len(sources):,}")
+    print(f"    No counterpart:         {source_counts.eq(0).sum():,}")
+    print(f"    Unique counterpart:     {source_counts.eq(1).sum():,}")
+    print(f"    Multiple counterparts:  {source_counts.gt(1).sum():,}")
+
+    # CFD disagreement among multiple counterparts.
+    scores = (
+        source_pairs.groupby("protospacerID", sort=False)["CFD_qry"]
+        .agg(["min", "max"])
     )
 
-    ambiguous.to_csv(
-        out_dir / "ambiguous_syntenic_relationships.tsv",
-        sep="\t"
+    spread = scores["max"] - scores["min"]
+
+    print("\n[INFO] Corresponding-source CFD variation")
+    print(f"    Different CFD values: {spread.gt(0).sum():,}")
+    print(f"    CFD range >= 0.1:     {spread.ge(0.1).sum():,}")
+    print(f"    CFD range >= 0.5:     {spread.ge(0.5).sum():,}")
+
+    # Query alignments matching both reference roles.
+    mixed_roles = (
+        qualifying.groupby("name_qry", sort=False)["is_design_source_ref"]
+        .nunique()
+        .gt(1)
     )
 
-    relationship_columns = ["syntenic_within_tolerance", "same_block_outside_tolerance",
-                            "same_chr_different_block", "different_chr", "unresolved"]
-    if not pair_summary[relationship_columns].sum(axis=1).eq(pair_summary["n_pairs"]).all():
-        raise AssertionError("Relationship counts do not add up to Cartesian pair counts")
-
-    # Aggregate by reference/query alignment multiplicity
-    summary = (
-        pair_summary.groupby(["n_ref", "n_qry"])
-        .agg(
-            protospacers=("n_pairs", "size"),
-            total_pairs=("n_pairs", "sum"),
-            syntenic_pairs=("syntenic_within_tolerance", "sum"),
-            same_block_outside_tolerance_pairs=("same_block_outside_tolerance", "sum"),
-            same_chr_different_block_pairs=("same_chr_different_block", "sum"),
-            different_chr_pairs=("different_chr", "sum"),
-            unresolved_pairs=("unresolved", "sum")
-        )
-        .reset_index()
-    )
-
-    print(summary.to_string(index=False))
-
-    pair_summary.to_csv(
-        out_dir / "protospacer_relationship_summary.tsv",
-        sep="\t"
-    )
-
-    summary.to_csv(
-        out_dir / "relationship_multiplicity_summary.tsv",
-        sep="\t",
-        index=False
-    )
-
-
-    # LEGACY guide-level analysis retained *unchanged* for comparison only.
-    # This selects one pair per protospacerID, unlike the relationship summary above.
-    # Its cross-chromosome distance is not biologically meaningful; do not interpret
-    # this as the new chromosome/block-aware locus-level classification.
-    # (Tied distances inherit the row ordering of the input CFD tables.)
-    merged_best = (merged.sort_values("proj_dist")
-                   .drop_duplicates(subset="protospacerID", keep="first"))
-
-    conserved = merged_best[merged_best["proj_dist"] <= tol]
-    failed_tol = merged_best[merged_best["proj_dist"] > tol]
-    conserved.to_csv(out_dir / "conserved_pams.csv", index=False)
-    failed_tol.to_csv(out_dir / "failed_tolerance_pams.csv", index=False)
-
-    summary = summarize_tolerances(merged_best, counts, tolerances)
-    summary.to_csv(out_dir / "conservation_by_tolerance.tsv", sep="\t", index=False)
-    print("[INFO] Unique-candidate conservation counts (not Bowtie alignment rows):")
-    print(summary[["tolerance_bp", "ref_only", "qry_only", "within_tolerance",
-                   "exceeds_tolerance", "synteny_unresolved"]].to_string(index=False))
-    return summary
-
+    print("\n[INFO] Query alignments matching both reference roles")
+    print(f"    Mixed-role alignments: {mixed_roles.sum():,}")
 
 def main():
     args = parse_args()
     ref_cfd = load_cfd_table(args.ref_cfd)
-    qry_cfd = load_cfd_table(args.query_cfd)
-    counts = candidate_counts(ref_cfd, qry_cfd)
+    qry_cfd = load_cfd_table(args.query_cfd) # good
+
+    counts = candidate_counts(ref_cfd, qry_cfd) # reporting only
     print(f"[INFO] Unique candidate IDs: {counts['ref_detected']:,} ref; "
           f"{counts['qry_detected']:,} query; {counts['shared']:,} shared")
 
-    _, primary_alns = parse(args.delta)
+    _, primary_alns = parse(args.delta) # from svmu
     resolve_synteny(primary_alignments=primary_alns, breakpoint_map=None)
     ref_trees = {aln.reference: aln.reference_synteny_tree for aln in primary_alns.values()}
     qry_trees = {aln.query: aln.query_synteny_tree for aln in primary_alns.values()}
@@ -404,24 +509,49 @@ def main():
     ref_df = assign_synteny(ref_cfd, ref_trees, mode="reference") # tracks a unique name and protospacerID
     qry_df = assign_synteny(qry_cfd, qry_trees, mode="query")
 
-    unmapped_ref = ref_df[ref_df["syntenic_block"].isna()]
-    unmapped_qry = qry_df[qry_df["syntenic_block"].isna()]
-    unmapped_ref.to_csv(args.out_dir / "unmapped_ref.csv", index=False)
-    unmapped_qry.to_csv(args.out_dir / "unmapped_qry.csv", index=False)
+    # track guides which could not be assigned to a syntenic block (num hits != 1)
+    unassigned_ref = ref_df[ref_df["syntenic_block"].isna()]
+    unassigned_qry = qry_df[qry_df["syntenic_block"].isna()]
+    unassigned_ref.to_csv(args.out_dir / "unassigned_ref.csv", index=False)
+    unassigned_qry.to_csv(args.out_dir / "unassigned_qry.csv", index=False)
+
     print(f"[INFO] Alignment rows without unique synteny: "
-          f"{len(unmapped_ref):,} reference; {len(unmapped_qry):,} query")
+          f"{len(unassigned_ref):,} reference; {len(unassigned_qry):,} query")
 
-    source = None
-    if args.source_manifest is not None:
-        # Load the provenance manifest only when requested. The historical
-        # command-line interface remains usable for small debugging datasets.
-        manifest = pd.read_csv(args.source_manifest, sep="\t")
-        source = mark_design_source(ref_df, manifest)
-        # Give both DataFrames a same-named flag so merge() produces the
-        # explicit _ref/_qry suffixes used by the relationship report.
-        qry_df["is_design_source"] = False
-    merge_and_filter(ref_df, qry_df, args.out_dir, args.tol, args.tolerances,
-                     counts, source, args.ref_name, args.query_name)
+    manifest = pd.read_csv(args.source_manifest, sep="\t") # load provenance
+    # manifest schema comes from pam_discovery
+    # fields = ["protospacerID", "source_chr", "source_start", "source_end", "source_strand", "guide_23mer", "guide_20mer", "source_pam"]
+    source = mark_design_source(ref_df, manifest)
+    # Give both DataFrames a same-named flag so merge() produces the
+    # explicit _ref/_qry suffixes used by the relationship report.
+    qry_df["is_design_source"] = False
 
+    merged = pair_alignments(ref_df, qry_df, args.tol)
+
+    summarize_pairing(ref_df, qry_df, merged, args.tol) # write summary statistics for the cartesian product and synteny findings
+    summarize_correspondence(ref_df, merged)
+    # Classify individual alignments and calculate source CFD scores.
+    design_ref_cfd, design_qry_cfd = classify_sites(
+        ref_df, qry_df, merged
+    )
+
+    ## There are three tiers of outputs. Single guide findings, single alignment findings, paired findings
+    # One row per guide.
+    write_all_guides(
+        ref_df, qry_df,
+        design_ref_cfd, design_qry_cfd,
+        args.out_dir
+    )
+
+    # One row per alignment.
+    write_all_alns(
+        ref_df, qry_df, source,
+        design_ref_cfd, design_qry_cfd,
+        args.out_dir, args.ref_name, args.query_name
+    )
+
+    # One row per candidate alignment pair.
+    write_paired_relationships(merged, args.out_dir)
+    
 if __name__ == "__main__":
     main()

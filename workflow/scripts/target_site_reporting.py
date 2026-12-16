@@ -1,52 +1,24 @@
-"""Build site-level CRISPR targeting tables from the existing mapper results.
+"""Classify alignments and report sites, candidate pairs and guides."""
 
-This module deliberately DOES NOT change Bowtie alignments, CFD scores, or the
-legacy one-best-pair summary. It projects the relationship evidence back onto
-individual alignment rows (the unit needed to find unexpected query targets).
-"""
+import gzip
 
 import numpy as np
-import pandas as pd
-
-
-RELATIONSHIP_TYPES = (
-    "syntenic_within_tolerance",
-    "same_block_outside_tolerance",
-    "same_chr_different_block",
-    "different_chr",
-    "unresolved",
-)
 
 
 def mark_design_source(ref_df, manifest):
-    """Tag the ISO1 alignment at the exact original guide discovery locus.
-
-    The discovery FASTA is now chromosome-length, so `source_start_local` and
-    `source_end_local` equal genomic coordinates and align directly to CFD
-    positions from the full ISO1 genome.
-
-    We also compare oriented 23-mer sequences, not merely coordinates, to
-    avoid assigning a hit on the opposite strand to the original source.
-    """
+    """Flag the original ISO1 alignment using full-chromosome coordinates."""
     source = manifest.set_index("protospacerID", verify_integrity=True)
     ref_df["is_design_source"] = (
         ref_df["ref_chr"].eq(ref_df["protospacerID"].map(source["source_chr"]))
-        & ref_df["ref_start"].eq(ref_df["protospacerID"].map(source["source_start_local"]))
-        & ref_df["ref_end"].eq(ref_df["protospacerID"].map(source["source_end_local"]))
+        & ref_df["ref_start"].eq(ref_df["protospacerID"].map(source["source_start"]))
+        & ref_df["ref_end"].eq(ref_df["protospacerID"].map(source["source_end"]))
         & ref_df["genome_target"].eq(ref_df["protospacer"])
     )
     return source
 
 
-def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry_name):
-    """Preserve every alignment and derive per-guide summaries.
-
-    A qualifying relationship is a same-chromosome, same-block pair with
-    projection distance within the selected tolerance. A hit is 'matched'
-    if it participates in >=1 such pair; there is NO forced one-to-one match.
-    Thus 10x10 repetitive cases may retain all 100 qualifying pairs, while
-    each of the 20 genomic alignment rows is counted once in site statistics.
-    """
+def classify_sites(ref_df, qry_df, merged):
+    """Annotate both alignment tables in place and return per-guide source CFD maxima."""
     required = {"protospacerID", "name", "ref_chr", "ref_start", "ref_end",
                 "CFD", "pam", "genome_target", "syntenic_block"}
     for side, df in (("reference", ref_df), ("query", qry_df)):
@@ -60,9 +32,9 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
     matching = merged.loc[qualifying, ["name_ref", "name_qry", "is_design_source_ref"]]
     # Names are unique ONLY within their assembly, so never join ref and query
     # by the '_1', '_2', ... suffix. These are independent identifier spaces.
-    matched_ref = pd.Index(matching["name_ref"].unique())
-    matched_qry = pd.Index(matching["name_qry"].unique())
-    source_qry = pd.Index(matching.loc[matching["is_design_source_ref"], "name_qry"].unique())
+    matched_ref = matching["name_ref"].unique()
+    matched_qry = matching["name_qry"].unique()
+    source_qry = matching.loc[matching["is_design_source_ref"], "name_qry"].unique()
 
     ref_df["has_syntenic_partner"] = ref_df["name"].isin(matched_ref)
     qry_df["has_syntenic_partner"] = qry_df["name"].isin(matched_qry)
@@ -106,11 +78,13 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
                       .groupby("protospacerID")["CFD"].max())
     design_qry_cfd = (qry_df.loc[qry_df["matches_design_source"]]
                       .groupby("protospacerID")["CFD"].max())
+    return design_ref_cfd, design_qry_cfd
 
-    # Include *unassigned* alignments too. Assigning them 'unresolved' is safer
-    # than incorrectly interpreting failed synteny resolution as a new target.
-    provenance_cols = ["source_chr", "source_start_local", "source_end_local",
-                       "source_start", "source_end", "source_strand", "source_pam"]
+
+def write_target_sites(ref_df, qry_df, source, design_ref_cfd, design_qry_cfd,
+                       out_dir, ref_name, qry_name):
+    """Write one row per alignment, including unresolved sites."""
+    provenance_cols = ["source_chr", "source_start", "source_end", "source_strand", "source_pam"]
     output_cols = ["protospacerID", "name", "assembly", "ref_chr", "ref_start",
                    "ref_end", "protospacer", "genome_target", "wt", "sg", "pam", "CFD",
                    "mismatches", "midpoint", "syntenic_block",
@@ -118,7 +92,6 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
                    "has_syntenic_partner", "matches_design_source",
                    "design_source_CFD_ref", "corresponding_source_CFD_query"] + provenance_cols
     target_path = out_dir / "target_sites.tsv.gz"
-    import gzip
     with gzip.open(target_path, "wt", newline="") as fh:
         first = True
         for label, df in ((ref_name, ref_df), (qry_name, qry_df)):
@@ -136,9 +109,9 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
                 )
                 first = False
 
-    # Keep a compact *edge table* in addition to the site table. All Cartesian
-    # pairs are retained; its rows are possible relationships, NOT independent
-    # genomic sites. Readers can use this to audit ambiguous/repetitive hits.
+
+def write_site_relationships(merged, out_dir):
+    """Write every candidate pair, including pairs that failed to match."""
     edge_cols = ["protospacerID", "name_ref", "name_qry", "ref_chr_ref",
                  "ref_start_ref", "ref_end_ref", "ref_chr_qry", "ref_start_qry",
                  "ref_end_qry", "syntenic_block_ref", "syntenic_block_qry",
@@ -153,43 +126,41 @@ def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry
             chunk.to_csv(fh, sep="\t", index=False, header=first, na_rep="NA")
             first = False
 
-    # Aggregate *distinct alignments*; counting nonsyntenic Cartesian edges
-    # would inflate the number of novel potential query sites (e.g. PAM_1).
-    def counts(df, label):
-        # Groupby-sum is vectorized. Avoid a Python lambda over ~8M guide IDs.
-        counts_df = df.groupby("protospacerID", sort=False).agg(
-            **{f"n_{label}": ("name", "size"),
-               f"n_{label}_matched": ("has_syntenic_partner", "sum")}
-        )
-        counts_df[f"n_{label}_unresolved"] = (
-            df.loc[df["syntenic_block"].isna()].groupby("protospacerID").size()
-        ).reindex(counts_df.index, fill_value=0)
-        resolved_unmatched = (df["syntenic_block"].notna()
-                              & ~df["has_syntenic_partner"])
-        counts_df[f"n_{label}_unmatched"] = (
-            df.loc[resolved_unmatched].groupby("protospacerID").size()
-        ).reindex(counts_df.index, fill_value=0)
-        return counts_df
 
-    per_guide = counts(ref_df, "ref").join(counts(qry_df, "qry"), how="outer").fillna(0)
-    count_cols = [c for c in per_guide if c.startswith("n_")]
-    per_guide[count_cols] = per_guide[count_cols].astype("int32")
+def write_guide_targeting_summary(ref_df, qry_df, design_ref_cfd, design_qry_cfd, out_dir):
+    """Count each alignment once per guide, regardless of its number of partners."""
+    tables = []
+    for label, df in (("ref", ref_df), ("qry", qry_df)):
+        grouped = df.groupby("protospacerID", sort=False)
+        table = grouped.size().to_frame(f"n_{label}")
+        table[f"n_{label}_matched"] = grouped["has_syntenic_partner"].sum()
+        for status in ("unresolved", "unmatched"):
+            ids = df.loc[df["synteny_status"].eq(status), "protospacerID"]
+            table[f"n_{label}_{status}"] = ids.value_counts(sort=False).reindex(table.index, fill_value=0)
+        tables.append(table)
+
+    per_guide = tables[0].join(tables[1], how="outer").fillna(0).astype("int32")
     per_guide["delta_hits"] = per_guide["n_qry"] - per_guide["n_ref"]
     per_guide["design_source_CFD_ref"] = design_ref_cfd
     per_guide["corresponding_source_CFD_query"] = design_qry_cfd
-    query_unmatched = (qry_df["syntenic_block"].notna()
-                       & ~qry_df["has_syntenic_partner"])
+    query_unmatched = qry_df["synteny_status"].eq("unmatched")
     per_guide["max_unmatched_qry_CFD"] = (
         qry_df.loc[query_unmatched].groupby("protospacerID")["CFD"].max()
     )
     per_guide.index.name = "protospacerID"
+
+    for label in ("ref", "qry"):
+        cols = [f"n_{label}_{status}" for status in ("matched", "unmatched", "unresolved")]
+        if not per_guide[cols].sum(axis=1).eq(per_guide[f"n_{label}"]).all():
+            raise AssertionError(f"{label} alignment counts do not reconcile")
+
     per_guide.to_csv(out_dir / "guide_targeting_summary.tsv.gz", sep="\t",
                      compression="gzip", na_rep="NA")
 
-    if not ((per_guide["n_ref_matched"] + per_guide["n_ref_unmatched"]
-             + per_guide["n_ref_unresolved"] == per_guide["n_ref"]).all()
-            and (per_guide["n_qry_matched"] + per_guide["n_qry_unmatched"]
-                 + per_guide["n_qry_unresolved"] == per_guide["n_qry"]).all()):
-        raise AssertionError("Alignment-level counts do not reconcile")
-    print(f"[INFO] Site-level reports: {target_path} and site_relationships.tsv.gz")
-    print(f"[INFO] Per-guide report: guide_targeting_summary.tsv.gz ({len(per_guide):,} guides)")
+
+def write_analysis_tables(ref_df, qry_df, merged, source, out_dir, ref_name, qry_name):
+    """Run the four reporting steps for the synteny mapper."""
+    ref_cfd, qry_cfd = classify_sites(ref_df, qry_df, merged)
+    write_target_sites(ref_df, qry_df, source, ref_cfd, qry_cfd, out_dir, ref_name, qry_name)
+    write_site_relationships(merged, out_dir)
+    write_guide_targeting_summary(ref_df, qry_df, ref_cfd, qry_cfd, out_dir)

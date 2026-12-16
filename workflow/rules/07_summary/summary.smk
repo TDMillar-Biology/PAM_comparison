@@ -1,6 +1,5 @@
 # workflow/rules/07_summary/summary.smk
 
-
 rule map_pam_orthology:
     input:
         ref_cfd = rules.filter_differential_suppression.output.ref,
