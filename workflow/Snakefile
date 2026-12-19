@@ -28,9 +28,7 @@ rule all:
     input:
         rules.cfd_threshold_sensitivity.output.synteny_completeness,
         rules.cfd_threshold_sensitivity.output.synteny_enrichment,
-        rules.plot_tolerance_venns.output.sunburst_plot,
-        rules.plot_synteny_diagnostics.output.plot,
-        rules.summarize_cfd.output.report,
+        rules.map_pam_orthology.output,
         rules.summarize_targeting_landscape.output.report,
         rules.summarize_targeting_landscape.output.table,
         rules.liftoff_bl54591_annotation.output.gff3,
